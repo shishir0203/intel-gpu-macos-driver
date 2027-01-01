@@ -13,6 +13,7 @@ class IntelXeLink {
 public:
 	typedef int (*DpcdFn)(void *ctx, uint32_t addr, uint8_t *buf, uint32_t len, bool write);
 	enum Action { kDump = 0, kRetrain = 1, kModeset = 2, kModesetReadback = 3, kPowerDown = 4, kSave = 5, kRestore = 6 };
+	enum { kProtocolUnsupported = -7 };
 	// kSave: snapshot this output's registers (read only) for kRestore, the full modeset after system sleep cut the
 	// display's power (the registers it replays are then gone); kRestore replays the saved values instead of live ones
 	// regs: BAR0 MMIO; aux: AUX_CH_CTL the framebuffer's dpcd() talks to; dpcd(ctx, ...): native DPCD access over it
@@ -20,14 +21,18 @@ public:
 	// action on the output that feeds pipe `pipe` (transcoder = pipe); planeOn: whether plane 1 should scan out at the end
 	// (display sleep keeps it off). Returns 0 or a negative step code; the text log is in logText().
 	int run(int action, int pipe, bool planeOn);
+	// GOP's active output and C20 state; read-only diagnostics without sink AUX access.
+	int diagnose(int pipe);
 	static const char *logText();
 	static uint32_t logLength();
 
-	// The output, as found on the hardware and in the sink's DPCD (enum port/phy numbering as Linux)
+	// The output from the hardware registers and, for DP SST, the sink's DPCD (port/PHY numbering as Linux)
 	struct Out {
 		int port = -1;          // enum port: A 0, B 1, TC1 3 .. TC4 6
 		int phy = -1;           // enum phy: TC1..4 = PHY_F..I (5..8) on display 13+ (intel_port_to_phy)
-		int pipe = 0, trans = 0;
+		int pipe = 0, trans = 0, mode = -1;
+		uint32_t aux = 0;
+		bool auxMatches = false;
 		int lanes = 0;          // 1, 2, 4
 		int clock = 0;          // port clock in kHz (8b/10b only: 162000, 270000, 540000, 810000)
 		bool reversal = false;  // DDI_BUF_CTL / PORT_BUF_CTL1 bit 16 as the GOP set it (VBT lane reversal)
@@ -146,6 +151,8 @@ private:
 	void setPower(uint8_t mode);
 
 	bool identify(int pipe);
+	void logC20Diagnostic();
+	void logHdmiRate();
 	int precheck(int action);
 	int retrain();
 	int modeset(bool readback);
