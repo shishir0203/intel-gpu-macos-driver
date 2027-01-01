@@ -29,6 +29,7 @@
 #include <sys/kauth.h>
 #include <sys/proc.h>
 #include "IntelXeLink.h"
+#include "IntelXeHdmi.h"
 #include "IntelXeEdid.h"
 #include "IntelXeEdidHpd.h"
 #include "IntelXeDisplayPlan.h"
@@ -885,6 +886,9 @@ private:
 
 	uint32_t rd(uint32_t off) const { return *(volatile uint32_t *)(fRegs + off); }
 	void wr(uint32_t off, uint32_t v) { *(volatile uint32_t *)(fRegs + off) = v; }
+	static uint32_t gmbusRead(void *ctx, uint32_t off) { return ((IntelXeFramebuffer *)ctx)->rd(off); }
+	static void gmbusWrite(void *ctx, uint32_t off, uint32_t value) { ((IntelXeFramebuffer *)ctx)->wr(off, value); }
+	static void gmbusDelay(void *, uint32_t us) { IODelay(us); }
 	int auxXfer(uint32_t ctl, const uint8_t *tx, uint32_t txn, uint8_t *rx, uint32_t rxmax);
 	int i2cAux(uint32_t ctl, uint8_t req, const uint8_t *data, uint32_t len, uint8_t *out, uint8_t addr = 0x50);
 public:
@@ -1129,8 +1133,20 @@ public:
 	}
 	int linkAction(int action) {
 		if (!fRegs || fPipe < 0) return -1;
-		if (!fAux) { FBLOG("link: no AUX channel answered at start (no EDID), nothing to train over"); return -1; }
 		dispLock();
+		const uint32_t ddi = rd(TRANS_DDI_FUNC_CTL(fPipe));
+		const uint32_t sel = (ddi >> 27) & 0xF, mode = (ddi >> 24) & 7;
+		if (action != IntelXeLink::kDump && sel && mode != 2) {
+			FBLOG("link: refusing DP-only action %d on %s DDI mode before any display-state writes",
+			      action, mode == 0 ? "HDMI" : mode == 1 ? "DVI" : "non-DP-SST");
+			dispUnlock();
+			return IntelXeLink::kProtocolUnsupported;
+		}
+		if (!fAux && action != IntelXeLink::kDump) {
+			FBLOG("link: no AUX channel answered at start (no EDID), nothing to train over");
+			dispUnlock();
+			return -1;
+		}
 		// the link actions take the transcoder down: VRR goes off first (as Linux disables it before a modeset) and
 		// comes back only when the link did; a failed action leaves fixed refresh, the recovery state
 		const bool readOnly = action == IntelXeLink::kDump || action == IntelXeLink::kSave;
@@ -4231,6 +4247,11 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	if (!adoptFirmwareMode(ap->getPhysicalAddress(), ap->getLength())) { OSSafeReleaseNULL(fMMIO); fRegs = nullptr; return false; }
 	guardBegin();   // before anything that could take the machine down; published before the framebuffer is
 	probeEdid();
+	{
+		IntelXeLink link(fRegs, fAux, dpcdThunk, this);
+		const int r = link.diagnose(fPipe);
+		FBLOG("GOP output diagnostics %s (%d)", r ? "incomplete" : "logged", r);
+	}
 	parseEdid();
 	vrrProbeCaps();
 	buildModes();
@@ -4656,10 +4677,48 @@ bool IntelXeFramebuffer::readEdidInto(uint32_t ctl, uint8_t *edid, uint32_t *edi
 // put back as it was. Without an EDID the display is published unnamed with the one adopted mode.
 void IntelXeFramebuffer::probeEdid()
 {
-	uint32_t port = (rd(TRANS_DDI_FUNC_CTL(fPipe)) >> 27) & 0xF;   // 1 + enum port (A 0, B 1, TC1 3 ...)
+	const uint32_t ddi = rd(TRANS_DDI_FUNC_CTL(fPipe));
+	uint32_t port = (ddi >> 27) & 0xF;   // 1 + enum port (A 0, B 1, TC1 3 ...)
+	const uint32_t mode = (ddi >> 24) & 7;
 	int first = intelxehpd::auxIndexForDdiSelect(port);
 	// the panel's HPD pin (encoder->hpd_pin, hpd_mtp): DDI A/B -> SDE 16/17, TC1-4 -> SDE 24-27
 	fHpdPin = intelxehpd::hpdPinForDdiSelect(port);
+	if (mode == 0 || mode == 1) {
+		fAuxPort = -1;
+		fAux = 0;
+		fEdidLen = 0;
+		const int pin = intelxehdmi::gmbusPinForDdiSelect(port);
+		if (pin < 0) {
+			FBLOG("edid: DDI port select %u is %s; no known PCH_MTL GMBUS pin, AUX EDID probing disabled",
+			      port, mode == 0 ? "HDMI" : "DVI");
+			return;
+		}
+		FBLOG("edid: active DDI port select %u is %s; reading EDID from PCH_MTL GMBUS pin %d (TC3 pin 11)",
+		      port, mode == 0 ? "HDMI" : "DVI", pin);
+		const intelxehdmi::Io io = { this, gmbusRead, gmbusWrite, gmbusDelay };
+		intelxehdmi::Result r = intelxehdmi::readEdid(io, (uint8_t)pin, fEdid, sizeof fEdid, &fEdidLen);
+		if (r == intelxehdmi::kOk || r == intelxehdmi::kPartial) {
+			FBLOG("edid: %u bytes read over GMBUS pin %d for active %s DDI port select %u%s",
+			      fEdidLen, pin, mode == 0 ? "HDMI" : "DVI", port, r == intelxehdmi::kPartial ? " (partial extensions)" : "");
+			setProperty("IntelXeFBEdidGmbusPin", (unsigned long long)pin, 32);
+			return;
+		}
+		FBLOG("edid: active GMBUS pin %d read failed (%d); probing other PCH_MTL pins for diagnostics only",
+		      pin, r);
+		static const uint8_t otherPins[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+		for (uint32_t i = 0; i < sizeof otherPins; i++) {
+			const uint8_t other = otherPins[i];
+			if (other == pin) continue;
+			uint8_t probe[intelxehdmi::kEdidBlockSize];
+			uint32_t probeLen = 0;
+			r = intelxehdmi::readEdid(io, other, probe, sizeof probe, &probeLen);
+			if (r == intelxehdmi::kOk || r == intelxehdmi::kPartial)
+				FBLOG("edid: valid base EDID answered on GMBUS pin %u; not adopting it for active DDI port select %u (expected pin %d)",
+				      other, port, pin);
+		}
+		FBLOG("edid: no EDID on GMBUS pin %d or diagnostic pins; no AUX channel was queried for HDMI/DVI", pin);
+		return;
+	}
 	fAuxPort = first;   // edidhpd: the port's own AUX channel, tried again at a hotplug if nothing answered now
 	for (int k = -1; k < 6; k++) {
 		int a = k < 0 ? first : k;
@@ -4675,13 +4734,16 @@ void IntelXeFramebuffer::probeEdid()
 					for (int i = 0; i < 13 && fEdid[d + 5 + i] != 0x0A; i++) name[i] = (char)fEdid[d + 5 + i];
 					break;
 				}
-			FBLOG("edid: %u bytes on AUX %s (DDI port select %u), monitor \"%s\"", fEdidLen, kAuxName[a], port, name);
+			FBLOG("edid: %u bytes on AUX %s from the %s (active DDI port AUX %s, port select %u), monitor \"%s\"",
+			      fEdidLen, kAuxName[a], first >= 0 && a == first ? "active port" : "fallback AUX channel",
+			      first >= 0 ? kAuxName[first] : "unmapped", port, name);
 			setProperty("IntelXeFBEdidAux", kAuxName[a]);
 			fAux = ctl;
 			return;
 		}
 	}
-	FBLOG("edid: no reply on any AUX channel (DDI port select %u)", port);
+	FBLOG("edid: no reply on active port AUX %s or any fallback AUX channel (DDI port select %u)",
+	      first >= 0 ? kAuxName[first] : "unmapped", port);
 }
 
 // v10m: the EDID's mode list as Linux builds it (fb/IntelXeEdid.cpp; drm_edid.c _drm_edid_connector_add_modes) and the

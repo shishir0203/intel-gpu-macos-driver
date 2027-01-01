@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT
+name: Build kexts
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch MacKernelSDK
+        run: |
+          mkdir -p external
+          git clone --depth 1 https://github.com/acidanthera/MacKernelSDK external/MacKernelSDK
+      - name: Fetch verified firmware
+        run: sh firmware/fetch.sh
+      - name: Build IntelXe.kext and IntelXeFB.kext
+        run: python3 kernel/IntelXe/build.py --sdk external/MacKernelSDK --output build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IntelXe-kexts
+          path: |
+            build/IntelXe.kext
+            build/IntelXeFB.kext
+          if-no-files-found: error

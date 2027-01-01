@@ -123,7 +123,8 @@ constexpr uint32_t TIMER_TIMED_OUT = BIT(31), TIMER_VAL_MASK = 0xFFFFFF, TIMER_V
 // PHY registers over the bus
 constexpr uint16_t C20_WR_ADDRESS_L = 0xC02, C20_WR_ADDRESS_H = 0xC03, C20_WR_DATA_L = 0xC04, C20_WR_DATA_H = 0xC05;
 constexpr uint16_t C20_RD_ADDRESS_L = 0xC06, C20_RD_ADDRESS_H = 0xC07, C20_RD_DATA_L = 0xC08, C20_RD_DATA_H = 0xC09;
-constexpr uint16_t C20_VDR_SERDES_RATE = 0xD00, C20_VDR_CUSTOM_WIDTH = 0xD02, CX0_VDR_OVRD = 0xD71, CX0_VDROVRD_CTL = 0xD80;
+constexpr uint16_t C20_VDR_SERDES_RATE = 0xD00, C20_VDR_HDMI_RATE = 0xD01, C20_VDR_CUSTOM_WIDTH = 0xD02;
+constexpr uint16_t CX0_VDR_OVRD = 0xD71, CX0_VDROVRD_CTL = 0xD80;
 constexpr uint8_t C20_CONTEXT_TOGGLE = 0x01, C20_IS_DP = 0x40, C20_SERDES_RATE_MASK = 0xDE;   // IS_DP | DP_RATE 4:1 | IS_HDMI_FRL
 constexpr uint16_t CX0_TX_CONTROL(int tx, int c) { return (uint16_t)(0x400 + (tx - 1) * 0x200 + c); }
 constexpr uint8_t CONTROL2_DISABLE_SINGLE_TX = 0x40;
@@ -198,6 +199,7 @@ static_assert(S_NUM <= 64, "snapshot table");
 
 // result codes (debug.intelxefb_link read-back)
 enum { R_OK = 0, R_IDENTIFY = -1, R_DC_ON = -2, R_DPCD = -3, R_UNSUPPORTED = -4, R_MSGBUS = -5, R_LINK_DOWN = -6,
+       R_PROTOCOL = IntelXeLink::kProtocolUnsupported,
        R_TRAINING = -10, R_PLL = -12, R_VERIFY = -20 };
 
 // the output of the last successful action, for a run after a failed one left TRANS_DDI_FUNC_CTL without a port
@@ -1041,40 +1043,82 @@ void IntelXeLink::logFailure(const char *step)
 
 // ---- the actions -------------------------------------------------------------------------------------------------
 
-// The output from the pipe's TRANS_DDI_FUNC_CTL (port select = port + 1), lane reversal from DDI_BUF_CTL, SSC from
-// PORT_CLOCK_CTL. The AUX channel must be this port's (AUX A, or USBC n for TC n), the one the framebuffer talks to.
+// The output from TRANS_DDI_FUNC_CTL, lane reversal from DDI_BUF_CTL, and SSC from PORT_CLOCK_CTL. DP actions require
+// the framebuffer's AUX channel to match this port; diagnostics report the mismatch without using the other channel.
 bool IntelXeLink::identify(int pipe)
 {
 	o = Out();
 	o.pipe = o.trans = pipe;   // no eDP/DSI transcoders on BMG: transcoder = pipe
 	uint32_t ctl = rd(TR(pipe, 0x60400));
 	int sel = (int)((ctl >> 27) & 0xF);
-	if (sel && (ctl & FUNC_MODE_MASK) == FUNC_MODE_SST) {
+	o.mode = (int)((ctl & FUNC_MODE_MASK) >> 24);
+	if (sel) {
 		uint32_t w = (ctl & FUNC_WIDTH_MASK) >> 1;
 		o.port = sel - 1;
 		o.lanes = w == 4 ? 3 : (int)w + 1;
-	} else if (gLastOk && gLast.pipe == pipe) {
+	} else if (!sel && gLastOk && gLast.pipe == pipe) {
 		llog("TRANS_DDI_FUNC_CTL 0x%08x selects no DP SST port: using the output of the last run (port %d x%d)", ctl, gLast.port, gLast.lanes);
 		o.port = gLast.port;
 		o.lanes = gLast.lanes;
+		o.mode = gLast.mode;
 	} else {
-		llog("transcoder %c: TRANS_DDI_FUNC_CTL 0x%08x does not drive a DP SST port", 'A' + pipe, ctl);
+		llog("transcoder %c: TRANS_DDI_FUNC_CTL 0x%08x selects no output", 'A' + pipe, ctl);
 		return false;
 	}
 	if (o.port != 0 && (o.port < PORT_TC1 || o.port > PORT_TC1 + 3)) { llog("port %d is not on BMG (A, TC1-TC4)", o.port); return false; }
-	if (o.lanes != 1 && o.lanes != 2 && o.lanes != 4) { llog("lane count %d", o.lanes); return false; }
+	if (o.mode == 2 && o.lanes != 1 && o.lanes != 2 && o.lanes != 4) { llog("lane count %d", o.lanes); return false; }
 	o.phy = o.port >= PORT_TC1 ? 5 + o.port - PORT_TC1 : o.port;   // intel_port_to_phy, display 13+
-	uint32_t aux = o.port == 0 ? 0x64010 : 0x16F210 + (uint32_t)(o.port - PORT_TC1) * 0x200;
-	if (aux != fAuxFb) { llog("port %d uses AUX 0x%x but the framebuffer talks to 0x%x", o.port, aux, fAuxFb); return false; }
+	o.aux = o.port == 0 ? 0x64010 : 0x16F210 + (uint32_t)(o.port - PORT_TC1) * 0x200;
+	o.auxMatches = o.aux == fAuxFb;
+	static const char *const modes[] = { "HDMI", "DVI", "DP SST", "DP MST", "FDI", "DP 2x2", "DP 4x2", "DP 4x4" };
+	char portName[8];
+	if (o.port == 0) strlcpy(portName, "A", sizeof portName);
+	else snprintf(portName, sizeof portName, "TC%d", o.port - PORT_TC1 + 1);
 	uint32_t buf = rd(DDI_BUF_CTL(o.port)), pb1 = rd(PORT_BUF_CTL1(o.port));
 	o.reversal = (buf & BUF_REVERSAL) || (pb1 & PB_REVERSAL);
 	if (!(buf & BUF_REVERSAL) != !(pb1 & PB_REVERSAL)) llog("lane reversal differs: DDI_BUF_CTL 0x%08x, PORT_BUF_CTL1 0x%08x", buf, pb1);
 	if (!(buf & BUF_REVERSAL) && !(pb1 & PB_REVERSAL) && gLastOk && gLast.port == o.port) o.reversal = gLast.reversal;
 	o.ssc = rd(PORT_CLOCK_CTL(o.port)) & SSC_ENABLE_PLLB;
 	if (!(rd(PORT_CLOCK_CTL(o.port)) & (PLL_REQ(0) | PLL_REQ(1))) && gLastOk && gLast.port == o.port) o.ssc = gLast.ssc;
-	llog("output: pipe/transcoder %c, port %d (%s%d), PHY %c, x%d, lane reversal %d, SSC %d, AUX 0x%x", 'A' + pipe, o.port,
-	     o.port ? "TC" : "A", o.port ? o.port - PORT_TC1 + 1 : 0, 'A' + o.phy, o.lanes, o.reversal, o.ssc, aux);
+	llog("output: pipe/transcoder %c, DDI port %d (%s), mode %s (%d), PHY %c, x%d, lane reversal %d, SSC %d, active AUX 0x%x, framebuffer AUX 0x%x",
+	     'A' + pipe, o.port, portName,
+	     o.mode >= 0 && o.mode < (int)(sizeof modes / sizeof modes[0]) ? modes[o.mode] : "unknown", o.mode,
+	     'A' + o.phy, o.lanes, o.reversal, o.ssc, o.aux, fAuxFb);
+	if (!o.auxMatches) llog("active DDI port AUX 0x%x differs from the framebuffer EDID/DPCD AUX 0x%x", o.aux, fAuxFb);
 	return true;
+}
+
+void IntelXeLink::logHdmiRate()
+{
+	const int lane0 = msgRead(0, C20_VDR_HDMI_RATE);
+	const int lane1 = msgRead(1, C20_VDR_HDMI_RATE);
+	llog("C20 HDMI_RATE (VDR 0xD01): lane 0 raw %d, field %d; lane 1 raw %d, field %d",
+	     lane0, lane0 < 0 ? -1 : lane0 & 3, lane1, lane1 < 0 ? -1 : lane1 & 3);
+}
+
+void IntelXeLink::logC20Diagnostic()
+{
+	C20Pll pll = {};
+	if (c20Readout(&pll)) logC20("C20 active context", pll);
+	else llog("C20 active context: readout failed over the PHY message bus");
+	logHdmiRate();
+}
+
+int IntelXeLink::diagnose(int pipe)
+{
+	gLogLen = 0;
+	gLog[0] = 0;
+	fPhyErrs = fWarns = 0;
+	llog("GOP display diagnostics, pipe %c (read-only)", 'A' + pipe);
+	if (!identify(pipe)) return R_IDENTIFY;
+	takeSnapshot();
+	logSnapshot();
+	const uint32_t pin = o.port < 2 ? (uint32_t)(16 + o.port) : (uint32_t)(21 + o.port);
+	const uint32_t sde = rd(0xC4000);
+	llog("HPD: SDEISR 0x%08x, selected SDE bit %u live %u, SHOTPLUG_CTL_DDI 0x%08x, SHOTPLUG_CTL_TC 0x%08x",
+	     sde, pin, !!(sde & BIT((int)pin)), rd(0xC4030), rd(0xC4034));
+	logC20Diagnostic();
+	return R_OK;
 }
 
 // Everything that can refuse runs before the first write. Also the read-only dump (action 0).
@@ -1129,6 +1173,7 @@ int IntelXeLink::precheck(int action)
 		            !bcmp(fReadback.mpll, r->pll.mpll, sizeof r->pll.mpll) && fReadback.serdes == r->pll.serdes && fReadback.width == r->pll.width;
 		llog("C20 readback %s the Linux table for %d kHz", same ? "matches" : "DIFFERS from", o.clock);
 	}
+	logHdmiRate();
 	logPhyLevels();
 	uint32_t clk = snap(S_CLOCK_CTL);
 	llog("PORT_CLOCK_CTL 0x%08x: PLL req/ack lane0 %u/%u lane1 %u/%u, refclk req/ack lane0 %u/%u lane1 %u/%u, clock select %u, "
@@ -1289,6 +1334,12 @@ int IntelXeLink::run(int action, int pipe, bool planeOn)
 	if (action < kDump || action > kRestore) return R_UNSUPPORTED;
 	llog("action %d: %s, pipe %c, plane %s at the end", action, kNames[action], 'A' + pipe, planeOn ? "on" : "off (display asleep)");
 	if (!identify(pipe)) return R_IDENTIFY;
+	if (o.mode != 2 && action != kDump) {
+		llog("refusing DP-only action %d on %s mode before any display-state writes", action,
+		     o.mode == 0 ? "HDMI" : o.mode == 1 ? "DVI" : "non-DP-SST");
+		return R_PROTOCOL;
+	}
+	if (o.mode == 2 && !o.auxMatches && action != kDump) return R_IDENTIFY;
 	takeSnapshot();
 	if (action == kSave) {
 		for (int i = 0; i < S_NUM; i++) gSaved[i] = fSnap[i].val;
@@ -1304,6 +1355,10 @@ int IntelXeLink::run(int action, int pipe, bool planeOn)
 		llog("restoring from the saved state");
 	}
 	logSnapshot();
+	if (action == kDump && (o.mode != 2 || !o.auxMatches)) {
+		logC20Diagnostic();
+		return R_OK;
+	}
 	int r = precheck(action == kRestore ? kModeset : action);
 	if (r == R_OK) {
 		if (action == kRetrain) r = retrain();
