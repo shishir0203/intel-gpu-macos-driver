@@ -700,6 +700,12 @@ void addEstablishedModes(Probed &p, const Edid &e)   // drm_edid.c:3925 add_esta
 // (do_hdmi_vsdb_modes 4820, without its 3D modes), YCbCr 4:2:0 VDB modes (do_y420vdb_modes 4605)
 void addCeaModes(Probed &p, const Edid &e, uint8_t *y420vdb)
 {
+	forEachCeaDb(e, [&](const uint8_t *db) {
+		const int len = ceaDbLen(db);
+		if (!ceaDbIsVendor(db, kHdmiIeeeOui) || len < 7 || !db[7]) return;
+		const int maxTmdsClock = (int)db[7] * 5000;   // max_tmds_clock from the HDMI VSDB, in kHz
+		if (!p.r->maxTmdsClock || maxTmdsClock < p.r->maxTmdsClock) p.r->maxTmdsClock = maxTmdsClock;
+	});
 	forEachCeaDb(e, [&](const uint8_t *db) {   // parse_cta_vdb: info->vics in VDB order
 		if (ceaDbTag(db) != kCtaDbVideo) return;
 		for (int i = 0; i < ceaDbLen(db); i++) {
@@ -934,6 +940,7 @@ bool parse(const uint8_t *edid, uint32_t len, Result *r)
 	r->count = r->overflow = 0;
 	r->revision = 0; r->digital = r->continuous = false;
 	r->minVfreq = r->maxVfreq = 0;
+	r->maxTmdsClock = 0;
 	r->blocks = r->badBlocks = 0;
 	r->hasCta = r->hasDisplayId = false;
 	r->hasRangeOnly = r->supportsRb = false;
@@ -1010,6 +1017,12 @@ int modeValid(const Mode &m, const Sink &s)
 	if (m.flags & kDblClk) return kHIllegal;
 	if (m.clock < 10000) return kClockLow;
 	if (m.clock > s.maxDotclk) return kClockHigh;
+	if (s.maxTmdsClock) {
+		if (m.clock > s.maxTmdsClock) return kClockHigh;
+		if (s.displayVer >= 30) { if (m.hdisplay > 6144) return kHIllegal; if (m.vdisplay > 4800) return kVIllegal; }
+		else if (s.displayVer >= 11) { if (m.hdisplay > 5120) return kHIllegal; if (m.vdisplay > 4320) return kVIllegal; }
+		return kOk;
+	}
 	// intel_dp.c:441 intel_dp_link_required vs intel_dp_max_link_data_rate -> drm_dp_helper.c:4635
 	// drm_dp_max_dprx_data_rate (8b/10b: 80 % channel coding efficiency)
 	const long long mode_rate = ((long long)m.clock * s.bpp + 7) / 8;

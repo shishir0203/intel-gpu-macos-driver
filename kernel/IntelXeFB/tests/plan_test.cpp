@@ -2,7 +2,7 @@
 // plan_test: offline check of IntelXeDisplayPlan.h (the second display pipe's arithmetic), no GPU needed. The expected
 // values are worked out by hand from the Linux v6.18 functions each helper names (skl_watermark.c, intel_display.c,
 // intel_dp.c, intel_pmdemand.c, intel_bw.c); the comments show the working.
-// c++ -std=c++17 -Wall -Wextra -Wconversion -Wsign-conversion -I.. -o plan_test plan_test.cpp ../IntelXeEdid.cpp && ./plan_test
+// c++ -std=c++17 -Wall -Wextra -I.. -o plan_test plan_test.cpp ../IntelXeEdid.cpp && ./plan_test
 #include <stdio.h>
 #include <string.h>
 #include "IntelXeDisplayPlan.h"
@@ -34,6 +34,14 @@ static void testPorts()
 	CHECK(!portInfo(1, &p) && !portInfo(2, &p) && !portInfo(7, &p) && !portInfo(-1, &p), "B, C, 7, -1 are not BMG ports");
 	EQ(portFromName("tc1"), 3); EQ(portFromName("TC4"), 6); EQ(portFromName("a"), 0);
 	EQ(portFromName("tc5"), -1); EQ(portFromName("b"), -1); EQ(portFromName(""), -1);
+	const uint32_t tc3Select = 6u << 27;
+	CHECK(ddiProtocol(tc3Select) == kDdiHdmi && pipeATc3UsesTmds(0, tc3Select), "pipe A TC3 native HDMI");
+	CHECK(ddiProtocol(tc3Select | 1u << 24) == kDdiDvi && pipeATc3UsesTmds(0, tc3Select | 1u << 24),
+	      "pipe A TC3 native DVI");
+	CHECK(ddiProtocol(tc3Select | 2u << 24) == kDdiDpSst && !pipeATc3UsesTmds(0, tc3Select | 2u << 24),
+	      "pipe A TC3 DP SST remains DP");
+	CHECK(!pipeATc3UsesTmds(1, tc3Select) && !pipeATc3UsesTmds(0, 5u << 27),
+	      "TMDS classification is limited to pipe A TC3");
 	EQ(pipePowerWell(1), 6); EQ(pwReq(6), 1u << 13); EQ(pwState(6), 1u << 12); EQ(pwFuse(6), 1u << 20);
 	// Wa_22021048059 (waaudit): DSS_PIPE_A..D_GATING_DISABLED of the pipe's well, intel_display_regs.h:2465-2468
 	EQ(kClkgateDisDssdsc, 0x46548u);

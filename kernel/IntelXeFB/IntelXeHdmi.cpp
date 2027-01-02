@@ -142,6 +142,74 @@ bool validBaseEdid(const uint8_t *edid)
 	return validEdidBlock(edid);
 }
 
+namespace {
+
+uint32_t floorLog2(uint64_t value)
+{
+	uint32_t result = 0;
+	while (value > 1) { value >>= 1; result++; }
+	return result;
+}
+
+}  // namespace
+
+bool computeC20TmdsPll(uint32_t pixelClockKHz, C20TmdsPll *pll)
+{
+	if (!pll || pixelClockKHz < kMinC20TmdsClockKHz || pixelClockKHz > kMaxC20TmdsClockKHz) return false;
+
+	const uint64_t dataRate = (uint64_t)pixelClockKHz * 10000;
+	const uint32_t txClockDiv = floorLog2(9999999999ull / dataRate);
+	const uint32_t vcoShift = floorLog2((4999999999ull * 256) / dataRate);
+	const uint64_t vco = (dataRate << vcoShift) >> 8;
+	const uint64_t multiplier = (vco << 28) / (38400000u >> 4);
+	const uint32_t mpllMultiplier = 2u * (uint32_t)(multiplier >> 32);
+	uint64_t divMultiplier = (vco * 16 + dataRate / 2) / dataRate;
+	if (mpllMultiplier > 0xFFF || txClockDiv > 7) return false;
+	if (divMultiplier > 255) divMultiplier = 255;
+
+	uint32_t vcoRange;
+	if (vco <= 3000000000ull) vcoRange = 3;
+	else if (vco <= 3500000000ull) vcoRange = 2;
+	else if (vco <= 4000000000ull) vcoRange = 1;
+	else vcoRange = 0;
+
+	*pll = {};
+	pll->tx[0] = 0xBE88;
+	pll->tx[1] = 0x5800;   // BMG: DCC range 8, bypass enabled, termination 2, TX_MISC 0
+	pll->cmn[0] = 0x0500;
+	pll->cmn[1] = 0x0005;
+	pll->mpllb[0] = (uint16_t)(txClockDiv << 13 | mpllMultiplier);
+	pll->mpllb[1] = (uint16_t)(31u << 10 | 1u << 8 | (uint32_t)divMultiplier);
+	pll->mpllb[2] = (uint16_t)(vcoRange << 14 | 20u << 7 | 6u);
+	pll->mpllb[3] = (uint16_t)(2u << 14 | 30u << 7 | 28u);
+	pll->mpllb[6] = (1u << 13) | (1u << 9);   // C20_MPLLB_FRACEN | SSC_UP_SPREAD
+	pll->mpllb[7] = 0xFFFF;
+	pll->mpllb[8] = (uint16_t)(multiplier >> 16);
+	pll->mpllb[9] = (uint16_t)multiplier;
+	pll->mpllb[10] = 1;   // HDMI_DIV_1
+	return true;
+}
+
+bool modeWithinTmdsLimit(uint32_t pixelClockKHz, uint32_t sinkMaxKHz, uint32_t sourceMaxKHz)
+{
+	return pixelClockKHz >= kMinC20TmdsClockKHz && sourceMaxKHz &&
+	       pixelClockKHz <= sourceMaxKHz && (!sinkMaxKHz || pixelClockKHz <= sinkMaxKHz);
+}
+
+bool packAviInfoframe(uint32_t width, uint32_t height, uint8_t frame[kAviInfoframeSize])
+{
+	if (!frame || !width || !height) return false;
+	for (uint32_t i = 0; i < kAviInfoframeSize; i++) frame[i] = 0;
+	frame[0] = 0x82;   // HDMI AVI infoframe
+	frame[1] = 0x02;
+	frame[2] = 0x0D;
+	frame[5] = (uint64_t)width * 9 == (uint64_t)height * 16 ? 0x28 : 0x18;   // 16:9 or 4:3, active format same
+	uint8_t sum = 0;
+	for (uint32_t i = 0; i < kAviInfoframeSize; i++) sum = (uint8_t)(sum + frame[i]);
+	frame[3] = (uint8_t)(0u - sum);
+	return true;
+}
+
 Result readEdid(const Io &io, uint8_t pin, uint8_t *edid, uint32_t capacity, uint32_t *length)
 {
 	if (!validIo(io) || !edid || !length || pin == 0 || pin > 15 || capacity < kEdidBlockSize) return kInvalidArgument;

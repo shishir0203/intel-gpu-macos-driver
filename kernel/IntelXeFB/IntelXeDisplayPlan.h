@@ -67,6 +67,17 @@ inline int portFromName(const char *s)
 	if (lc(s[0]) == 't' && lc(s[1]) == 'c' && s[2] >= '1' && s[2] <= '4' && !s[3]) return kPortTc1 + s[2] - '1';
 	return -1;
 }
+enum DdiProtocol : uint8_t { kDdiHdmi, kDdiDvi, kDdiDpSst, kDdiOther };
+constexpr DdiProtocol ddiProtocol(uint32_t funcCtl)
+{
+	const uint32_t mode = (funcCtl >> 24) & 7;
+	return mode == 0 ? kDdiHdmi : mode == 1 ? kDdiDvi : mode == 2 ? kDdiDpSst : kDdiOther;
+}
+constexpr bool pipeATc3UsesTmds(uint32_t pipe, uint32_t funcCtl)
+{
+	return pipe == 0 && ((funcCtl >> 27) & 0xF) == 6 &&
+	       (ddiProtocol(funcCtl) == kDdiHdmi || ddiProtocol(funcCtl) == kDdiDvi);
+}
 // the power well of a pipe (intel_display_power_map.c xelpdp_power_wells_main): PW_A..PW_D = HSW_PWR_WELL_CTL2 index
 // 5..8 (XELPD_PW_CTL_IDX_PW_A..D), request 2 << 2i, state 1 << 2i; the fuse of power gate idx + 1 is SKL_FUSE_STATUS
 // bit 27 - (idx + 1) (pw_idx_to_pg, gen9_wait_for_power_well_fuses)

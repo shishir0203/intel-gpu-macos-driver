@@ -439,6 +439,8 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	char fEdidLast[200] = "none";
 	char fSinkLast[160] = "none";               // the sink's DPCD state at the last detection (black-panel diagnostic)
 	uint8_t fEdidRd1[kEdidMax], fEdidRd2[kEdidMax];   // the two re-reads (under fEdidLock)
+	bool fNativeTmds = false, fNativeHdmi = false;
+	uint8_t fTmdsGmbusPin = 0;
 	struct SinkDiag { bool ok; uint8_t rev, dsp, bw, lanes, sinkCount, st[4], power; };
 	// edidhpd, late AUX: the monitor was off when the driver started (no AUX answered, the fixed mode table). The port's
 	// own AUX channel (fAuxPort, from TRANS_DDI_FUNC_CTL) is tried again at each detection until the sink answers.
@@ -895,6 +897,7 @@ public:
 	int dpcd(uint32_t addr, uint8_t *buf, uint32_t len, bool write);
 private:
 	bool readEdid(uint32_t ctl);
+	bool readTmdsEdid(uint8_t *edid, uint32_t *length, bool *complete);
 	void probeEdid();
 	// Display sleep turns the plane off, so the panel shows the pipe's black background as on any Mac whose display
 	// sleeps; left on, the monitor kept the last frame and the machine looked frozen. Pipe, transcoder and DP link stay
@@ -1355,6 +1358,7 @@ public:
 		uint32_t w, h, vt, ext; uint64_t pclk;
 		if (depth != 0 || !modeLookup(mode, &w, &h, &vt, &pclk, &ext)) return kIOReturnUnsupported;
 		if (mode == fMode) return kIOReturnSuccess;
+		if (fNativeTmds && (pclk != fPclkCur || vt != fModeVT || ext)) return kIOReturnUnsupported;
 		// the cursor's coordinates come in the reported size (a HiDPI mode's scaled size); the plane runs the panel's
 		const uint32_t spaceW = w, spaceH = h;
 		{   // accelerator backed (a CoreDisplay HiDPI timing, or a GPU-scaled driver mode): WindowServer scales on the GPU
@@ -2550,6 +2554,7 @@ int IntelXeFramebuffer::hpdRetrain(const char *why)
 // LINK_STATUS_CHANGED) and the link retrained if channel EQ is lost. Automated test / CP_IRQ / sink-specific: logged.
 void IntelXeFramebuffer::hpdShortPulse()
 {
+	if (fNativeTmds) { hpdDetect("short pulse", false); return; }
 	uint8_t esi[4] = {}, rev = 0, dsp = 0;
 	bool full = false, checked = false, ok = true, readOk;
 	dispLock();
@@ -2600,9 +2605,9 @@ void IntelXeFramebuffer::hpdWork()
 	if (!fHpdPin || !((longs | shorts) & fHpdPin)) return;
 	// resume and the DPMS wake do a full modeset anyway; without an AUX channel only a long pulse is handled (the late
 	// AUX discovery: a monitor that was off at start)
-	if (hpdOutputDown() || (!fAux && !(longs & fHpdPin))) {
+	if (hpdOutputDown() || (!fAux && !fNativeTmds && !(longs & fHpdPin))) {
 		snprintf(fHpdLast, sizeof fHpdLast, "%s: not handled (%s)", (longs & fHpdPin) ? "long" : "short",
-		         fSysSuspended ? "system sleep" : !fAux ? "no AUX" : "output powered down");
+		         fSysSuspended ? "system sleep" : !fAux && !fNativeTmds ? "no AUX" : "output powered down");
 		FBLOG("hotplug: panel %s", fHpdLast);
 		return;
 	}
@@ -2665,7 +2670,7 @@ const char *IntelXeFramebuffer::detectSkip() const
 	if (fEdidStopping || fStopping) return "stopping";
 	if (hpdOutputDown()) return fSysSuspended ? "system sleep" : "output powered down";
 	if (!fHpdPin) return "no hotplug pin";
-	if (!fAux) return "no AUX channel answered (the sink is off or not awake yet)";
+	if (!fAux && !fNativeTmds) return "no AUX channel answered (the sink is off or not awake yet)";
 	if (!(rd(SDEISR) & fHpdPin)) return "panel port not live";
 	return nullptr;
 }
@@ -2716,15 +2721,17 @@ void IntelXeFramebuffer::hpdDetect(const char *why, bool longPulse)
 {
 	if (!fEdidLock || fEdidStopping || fStopping) return;
 	IOLockLock(fEdidLock);
-	(void)auxLateLocked(why);
+	if (!fNativeTmds) (void)auxLateLocked(why);
 	if (const char *skip = detectSkip()) {
 		FBLOG("hotplug: %s: no detection (%s)", why, skip);
-		const bool waitAux = !fAux && !fEdidStopping && !fStopping && !hpdOutputDown() && fHpdPin && (rd(SDEISR) & fHpdPin);
+		const bool waitAux = !fAux && !fNativeTmds && !fEdidStopping && !fStopping && !hpdOutputDown() && fHpdPin &&
+		                     (rd(SDEISR) & fHpdPin);
 		IOLockUnlock(fEdidLock);
 		if (waitAux) edidRetriesArm(why);   // the sink may answer on its AUX a moment later
 		return;
 	}
-	detectLocked(why, longPulse);
+	if (fNativeTmds) (void)edidRecheckLocked(why);
+	else detectLocked(why, longPulse);
 	IOLockUnlock(fEdidLock);
 	edidRetriesArm(why);
 }
@@ -2750,12 +2757,14 @@ void IntelXeFramebuffer::edidRetry()
 	const int no = (int)OSIncrementAtomic(&fEdidRetryNo) + 1;
 	char why[24]; snprintf(why, sizeof why, "retry %d", no);
 	IOLockLock(fEdidLock);
-	(void)auxLateLocked(why);
+	if (!fNativeTmds) (void)auxLateLocked(why);
 	if (const char *skip = detectSkip()) {
-		const bool waitAux = !fAux && !fEdidStopping && !fStopping && !hpdOutputDown() && fHpdPin && (rd(SDEISR) & fHpdPin);
+		const bool waitAux = !fAux && !fNativeTmds && !fEdidStopping && !fStopping && !hpdOutputDown() && fHpdPin &&
+		                     (rd(SDEISR) & fHpdPin);
 		FBLOG("hotplug: %s: no detection (%s)%s", why, skip, waitAux ? "" : ", no more retries");
 		if (!waitAux) { fEdidRetriesLeft = 0; IOLockUnlock(fEdidLock); return; }
-	} else detectLocked(why, false);
+	} else if (fNativeTmds) (void)edidRecheckLocked(why);
+	else detectLocked(why, false);
 	IOLockUnlock(fEdidLock);
 	if (left > 0 && fEdidRetriesLeft > 0 && !fEdidStopping && !fStopping) {
 		uint64_t d; clock_interval_to_deadline(1000, kMillisecondScale, &d);
@@ -2771,14 +2780,18 @@ void IntelXeFramebuffer::edidRetry()
 // list. Caller holds fEdidLock.
 int IntelXeFramebuffer::edidRecheckLocked(const char *why)
 {
-	if (!fAux || fEdidStopping || fStopping) return -1;
+	if ((!fAux && !fNativeTmds) || fEdidStopping || fStopping) return -1;
 	fEdidChecks++;
 	uint32_t l1 = 0, l2 = 0;
 	bool c1 = false, c2 = false;
-	dispLock(); bool r1 = readEdidInto(fAux, fEdidRd1, &l1, &c1); dispUnlock();
+	dispLock();
+	bool r1 = fNativeTmds ? readTmdsEdid(fEdidRd1, &l1, &c1) : readEdidInto(fAux, fEdidRd1, &l1, &c1);
+	dispUnlock();
 	IOSleep(100);
 	if (fEdidStopping || fStopping) return -1;
-	dispLock(); bool r2 = readEdidInto(fAux, fEdidRd2, &l2, &c2); dispUnlock();
+	dispLock();
+	bool r2 = fNativeTmds ? readTmdsEdid(fEdidRd2, &l2, &c2) : readEdidInto(fAux, fEdidRd2, &l2, &c2);
+	dispUnlock();
 	const bool drop = gEdidDropDisplayId != 0;
 	if (drop) {   // test knob: the standby EDID, as if the sink served no DisplayID block
 		uint8_t *tmp = (uint8_t *)IOMalloc(kEdidMax);
@@ -3497,6 +3510,7 @@ void IntelXeFramebuffer::homeBigFree()
 
 IOReturn IntelXeFramebuffer::validateDetailedTiming(void *description, IOByteCount size)
 {
+	if (fNativeTmds) return kIOReturnUnsupported;
 	IODetailedTimingInformationV2 *t = nullptr;
 	if (description && size == sizeof(IOFBDisplayModeDescription)) t = &((IOFBDisplayModeDescription *)description)->timingInfo.detailedInfo.v2;
 	else if (description && size == sizeof(IODetailedTimingInformationV2)) t = (IODetailedTimingInformationV2 *)description;
@@ -3534,6 +3548,7 @@ IOReturn IntelXeFramebuffer::validateDetailedTiming(void *description, IOByteCou
 
 IOReturn IntelXeFramebuffer::setDetailedTimings(OSArray *array)
 {
+	if (fNativeTmds) return kIOReturnUnsupported;
 	int n = 0;
 	for (unsigned i = 0; array && i < array->getCount() && n < kMaxProg; i++) {
 		OSData *d = OSDynamicCast(OSData, array->getObject(i));
@@ -4633,6 +4648,15 @@ bool IntelXeFramebuffer::readEdid(uint32_t ctl)
 	return readEdidInto(ctl, fEdid, &fEdidLen);
 }
 
+bool IntelXeFramebuffer::readTmdsEdid(uint8_t *edid, uint32_t *length, bool *complete)
+{
+	if (!fTmdsGmbusPin || !edid || !length) return false;
+	const intelxehdmi::Io io = { this, gmbusRead, gmbusWrite, gmbusDelay };
+	const intelxehdmi::Result r = intelxehdmi::readEdid(io, fTmdsGmbusPin, edid, kEdidMax, length);
+	if (complete) *complete = r == intelxehdmi::kOk;
+	return r == intelxehdmi::kOk || r == intelxehdmi::kPartial;
+}
+
 // the panel's EDID (readEdid) or another connector's (connScan): kEdidMax bytes at most
 bool IntelXeFramebuffer::readEdidInto(uint32_t ctl, uint8_t *edid, uint32_t *edidLen, bool *complete)
 {
@@ -4680,6 +4704,16 @@ void IntelXeFramebuffer::probeEdid()
 	const uint32_t ddi = rd(TRANS_DDI_FUNC_CTL(fPipe));
 	uint32_t port = (ddi >> 27) & 0xF;   // 1 + enum port (A 0, B 1, TC1 3 ...)
 	const uint32_t mode = (ddi >> 24) & 7;
+	fNativeTmds = intelxeplan::pipeATc3UsesTmds((uint32_t)fPipe, ddi);
+	fNativeHdmi = fNativeTmds && intelxeplan::ddiProtocol(ddi) == intelxeplan::kDdiHdmi;
+	fTmdsGmbusPin = 0;
+	if (fNativeTmds) {
+		const int pin = intelxehdmi::gmbusPinForDdiSelect(port);
+		if (pin > 0) fTmdsGmbusPin = (uint8_t)pin;
+		setProperty("IntelXeFBNativeProtocol", fNativeHdmi ? "HDMI-TMDS" : "DVI-TMDS");
+		FBLOG("display: adopted pipe A DDI TC3 as %s; TMDS modesetting remains disabled",
+		      fNativeHdmi ? "HDMI" : "DVI");
+	}
 	int first = intelxehpd::auxIndexForDdiSelect(port);
 	// the panel's HPD pin (encoder->hpd_pin, hpd_mtp): DDI A/B -> SDE 16/17, TC1-4 -> SDE 24-27
 	fHpdPin = intelxehpd::hpdPinForDdiSelect(port);
@@ -4775,8 +4809,8 @@ void IntelXeFramebuffer::buildModes()
 	intelxeedid::Panel pn = {};
 	pn.width = fWidth; pn.height = fHeight; pn.htotal = fHT; pn.vtotal = fVT; pn.pclkHz = fPclk;
 	pn.hsyncStart = fHSS; pn.hsyncEnd = fHSE; pn.vsyncStart = fVSS; pn.vsyncEnd = fVSE;
-	pn.vrr = fVrrCapable && fVrrAllowed; pn.vrrMin = (int)fVrrMinHz; pn.vrrMax = (int)fVrrMaxHz;
-	pn.scaling = fScaling; pn.rates = fRates; pn.commonRates = fCommonRates; pn.maxVtotal = 8192;
+	pn.vrr = !fNativeTmds && fVrrCapable && fVrrAllowed; pn.vrrMin = (int)fVrrMinHz; pn.vrrMax = (int)fVrrMaxHz;
+	pn.scaling = fScaling; pn.rates = !fNativeTmds && fRates; pn.commonRates = !fNativeTmds && fCommonRates; pn.maxVtotal = 8192;
 	pn.edid = fEdidParse;
 	if (fEdidParse && fEdidParse->count) {
 		const uint32_t ddi = fPipe >= 0 ? rd(TRANS_DDI_FUNC_CTL(fPipe)) : 0, sel = (ddi >> 27) & 0xF, w = (ddi >> 1) & 7;
@@ -4784,7 +4818,13 @@ void IntelXeFramebuffer::buildModes()
 		sk.maxDotclk = 1305600;   // intel_cdclk.c:3401: 2 pixels/clock x 652800 kHz (display 11+, 38.4 MHz ref)
 		sk.linkRate = sel ? (int)rd(DDI_CLK_VALFREQ((int)sel - 1)) : 0;
 		sk.lanes = w == 3 ? 4 : (int)w + 1;   // DDI_PORT_WIDTH (IntelXeLink identify)
-		if (sk.linkRate < 162000 || sk.linkRate > 810000) {   // no clock readback: the sink's LINK_BW_SET (x 27 MHz)
+		if (fNativeTmds) {
+			const int sinkLimit = fEdidParse->maxTmdsClock ? fEdidParse->maxTmdsClock : 165000;
+			sk.maxTmdsClock = sinkLimit < intelxehdmi::kSourceMaxTmdsClockKHz ?
+			                  sinkLimit : intelxehdmi::kSourceMaxTmdsClockKHz;
+			sk.linkRate = 0;
+			sk.lanes = 4;
+		} else if (sk.linkRate < 162000 || sk.linkRate > 810000) {   // no clock readback: the sink's LINK_BW_SET (x 27 MHz)
 			uint8_t bw = 0;
 			sk.linkRate = dpcd(0x100, &bw, 1, false) == 0 && bw ? bw * 27000 : 810000;
 		}
@@ -4796,6 +4836,14 @@ void IntelXeFramebuffer::buildModes()
 			for (int i = 0; i < fEdidParse->count; i++) {
 				const intelxeedid::Mode &m = fEdidParse->modes[i];
 				int st = intelxeedid::modeValid(m, sk);
+				if (fNativeTmds && st == intelxeedid::kOk) {
+					if ((uint32_t)m.clock < intelxehdmi::kMinC20TmdsClockKHz) st = intelxeedid::kClockLow;
+					else if (!intelxehdmi::modeWithinTmdsLimit((uint32_t)m.clock, (uint32_t)sk.maxTmdsClock,
+					                                              intelxehdmi::kSourceMaxTmdsClockKHz))
+						st = intelxeedid::kClockHigh;
+				}
+				if (fNativeTmds && st == intelxeedid::kOk && (uint32_t)m.clock != fPclkCur / 1000)
+					st = intelxeedid::kClockHigh;   // no C20 TMDS modeset exists; expose only the adopted pixel clock
 				if (st == intelxeedid::kOk)
 					for (int j = 0; j < nv; j++)
 						if (intelxeedid::sameTimings(valid[j], m)) { st = intelxeedid::kDuplicate; valid[j].type |= m.type & intelxeedid::kTypePreferred; break; }
@@ -4811,14 +4859,24 @@ void IntelXeFramebuffer::buildModes()
 			fEdidValid = (uint32_t)nv;
 			fNumModes = intelxeedid::buildDriverModes(valid, nv, pn, fModes, intelxeedid::kMaxDriverModes);
 			fModesFromEdid = fNumModes > 0;
-			FBLOG("modes: link %d kHz x%d, %d EDID modes valid, %u refused -> %d driver modes", sk.linkRate, sk.lanes, nv,
-			      fEdidRejected, fNumModes);
+			FBLOG("modes: %s %d kHz limit, %d EDID modes valid, %u refused -> %d driver modes",
+			      fNativeTmds ? "TMDS" : "DP link", fNativeTmds ? sk.maxTmdsClock : sk.linkRate, nv, fEdidRejected, fNumModes);
 			IOFree(valid, sizeof(intelxeedid::Mode) * intelxeedid::kMaxModes);
 		}
 	}
 	if (!fNumModes) {
-		fNumModes = intelxeedid::fallbackDriverModes(pn, fModes, intelxeedid::kMaxDriverModes);
-		FBLOG("modes: no usable EDID modes, the fixed table: %d modes", fNumModes);
+		if (fNativeTmds) {
+			fModes[0] = {};
+			fModes[0].w = (uint16_t)fWidth; fModes[0].h = (uint16_t)fHeight; fModes[0].vt = fVT;
+			fModes[0].milliHz = fModes[0].nominalMilliHz =
+				(uint32_t)(fPclkCur * 1000 / ((uint64_t)fHT * fVT));
+			fModes[0].why = intelxeedid::kWhyFirmware;
+			fNumModes = 1;
+			FBLOG("modes: native TMDS has no validated EDID mode; exposing only the adopted firmware timing");
+		} else {
+			fNumModes = intelxeedid::fallbackDriverModes(pn, fModes, intelxeedid::kMaxDriverModes);
+			FBLOG("modes: no usable EDID modes, the fixed table: %d modes", fNumModes);
+		}
 	}
 	// The pipe still runs the firmware's timing, so the current (and startup) mode is the firmware's entry, which is not
 	// id 1 when an EDID rate above it sorted first (165 Hz before the GOP's 59.99 Hz on a 3440x1440 panel). Reporting 1
