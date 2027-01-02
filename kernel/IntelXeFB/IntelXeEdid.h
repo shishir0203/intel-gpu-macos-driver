@@ -67,6 +67,7 @@ struct Result {
 	int minVfreq, maxVfreq;  // drm_get_monitor_range (0 when the EDID gives none)
 	int blocks;              // valid blocks used (base + extensions)
 	int badBlocks;           // extension blocks dropped as invalid (edid_block_valid)
+	int maxTmdsClock;        // kHz from an HDMI VSDB (0 when the EDID does not advertise one)
 	bool hasCta, hasDisplayId;
 	// the "range limits only" descriptor of an EDID 1.4 continuous-frequency sink, which drm_get_monitor_range trusts as
 	// "any and all timings inside are accepted" (drm_edid.c:6483), for modeInRangeLimits
@@ -99,6 +100,7 @@ struct Sink {
 	int linkRate;      // kHz link symbol clock as i915 counts it (162000/270000/540000/810000)
 	int lanes;         // 1, 2, 4
 	int bpp;           // output bpp the link is checked at
+	int maxTmdsClock;  // kHz: nonzero selects the HDMI TMDS limit check instead of DP link bandwidth
 	bool interlace;    // connector->interlace_allowed (intel_dp.c:6714: false on display 12+)
 	bool ycbcr420;     // the pipe can send 4:2:0
 	int displayVer;    // DISPLAY_VER (14 for BMG)

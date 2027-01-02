@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
-// c++ -std=c++17 -Wall -Wextra -I.. -o hdmi_test hdmi_test.cpp ../IntelXeHdmi.cpp && ./hdmi_test
+// c++ -std=c++17 -Wall -Wextra -I.. -o hdmi_test hdmi_test.cpp ../IntelXeHdmi.cpp ../IntelXeEdid.cpp && ./hdmi_test
 #include <stdio.h>
 #include <string.h>
 #include "IntelXeHdmi.h"
+#include "IntelXeEdid.h"
 
 using namespace intelxehdmi;
 
@@ -78,6 +79,21 @@ static void makeEdid(uint8_t *edid)
 	}
 }
 
+static void makeHdmiEdid(uint8_t *edid, uint8_t maxTmdsUnits)
+{
+	memset(edid, 0, intelxehdmi::kEdidBlockSize * 2);
+	const uint8_t header[8] = { 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0 };
+	memcpy(edid, header, sizeof header);
+	edid[18] = 1; edid[19] = 4; edid[20] = 0x80; edid[126] = 1;
+	setChecksum(edid);
+	uint8_t *cta = edid + intelxehdmi::kEdidBlockSize;
+	cta[0] = 0x02; cta[1] = 3; cta[2] = 12;
+	cta[4] = 0x67;                 // HDMI VSDB, seven payload bytes
+	cta[5] = 0x03; cta[6] = 0x0C; cta[7] = 0x00;
+	cta[8] = 0x10; cta[9] = 0x00; cta[10] = 0x00; cta[11] = maxTmdsUnits;
+	setChecksum(cta);
+}
+
 static int fails;
 #define CHECK(c, msg) do { if (!(c)) { fails++; printf("FAIL: %s\n", msg); } } while (0)
 
@@ -96,6 +112,58 @@ int main()
 	CHECK(len == kEdidMax && memcmp(out, g.edid, sizeof out) == 0, "all E-DDC blocks and segment pointer read");
 	CHECK(g.segmentWrites == 2, "segment pointer written for blocks 2 and 3");
 	CHECK(g.pin == kGmbusPinTc3 && g.unexpectedWrites == 0, "only GMBUS registers touched");
+
+	C20TmdsPll pll60 = {}, pll100 = {};
+	CHECK(computeC20TmdsPll(148500, &pll60), "C20 TMDS PLL accepts 1080p60");
+	CHECK(computeC20TmdsPll(228800, &pll100), "C20 TMDS PLL accepts 1080p100");
+	CHECK(pll60.width == 0 && pll60.hdmiRate == 0 && pll60.tx[0] == 0xBE88 &&
+	      pll60.tx[1] == 0x5800 && pll60.mpllb[0] == 0x409A && pll60.mpllb[1] == 0x7D20 &&
+	      pll60.mpllb[2] == 0xCA06 && pll60.mpllb[3] == 0x8F1C && pll60.mpllb[6] == 0x2200 &&
+	      pll60.mpllb[7] == 0xFFFF && pll60.mpllb[8] == 0x5800 && pll60.mpllb[9] == 0 &&
+	      pll60.mpllb[10] == 1, "1080p60 PLL matches Linux C20 TMDS field math");
+	CHECK(pll100.width == 0 && pll100.hdmiRate == 0 && pll100.tx[0] == 0xBE88 &&
+	      pll100.tx[1] == 0x5800 && pll100.mpllb[0] == 0x40EE && pll100.mpllb[1] == 0x7D20 &&
+	      pll100.mpllb[2] == 0x0A06 && pll100.mpllb[3] == 0x8F1C && pll100.mpllb[6] == 0x2200 &&
+	      pll100.mpllb[7] == 0xFFFF && pll100.mpllb[8] == 0x2AAA && pll100.mpllb[9] == 0xAAAA &&
+	      pll100.mpllb[10] == 1, "1080p100 PLL matches Linux C20 TMDS field math");
+	CHECK(!computeC20TmdsPll(0, &pll60) && !computeC20TmdsPll(601000, &pll60), "C20 TMDS PLL rejects out-of-range clocks");
+	CHECK(modeWithinTmdsLimit(148500, 340000, kSourceMaxTmdsClockKHz) &&
+	      modeWithinTmdsLimit(228800, 340000, kSourceMaxTmdsClockKHz), "1080p60/100 fit the 340 MHz TMDS limit");
+	CHECK(!modeWithinTmdsLimit(340001, 340000, kSourceMaxTmdsClockKHz) &&
+	      !modeWithinTmdsLimit(148500, 340000, 0), "TMDS filtering enforces sink and source limits");
+	CHECK(!modeWithinTmdsLimit(228800, 220000, kSourceMaxTmdsClockKHz),
+	      "1080p100 is filtered when the sink limit is below its pixel clock");
+
+	uint8_t avi[kAviInfoframeSize] = {};
+	CHECK(packAviInfoframe(1920, 1080, avi), "AVI infoframe packs 1080p");
+	uint8_t aviSum = 0;
+	for (uint32_t i = 0; i < kAviInfoframeSize; i++) aviSum = (uint8_t)(aviSum + avi[i]);
+	CHECK(avi[0] == 0x82 && avi[1] == 0x02 && avi[2] == 0x0D && avi[5] == 0x28 && aviSum == 0,
+	      "AVI header, 16:9 aspect and checksum are valid");
+
+	uint8_t hdmiEdid[intelxehdmi::kEdidBlockSize * 2] = {};
+	makeHdmiEdid(hdmiEdid, 68);   // HDMI VSDB max TMDS clock: 68 x 5 MHz = 340 MHz
+	intelxeedid::Result parsed = {};
+	CHECK(intelxeedid::parse(hdmiEdid, sizeof hdmiEdid, &parsed) && parsed.maxTmdsClock == 340000,
+	      "EDID HDMI VSDB TMDS limit is parsed");
+	intelxeedid::Mode mode = {};
+	mode.clock = 148500; mode.hdisplay = 1920; mode.hsync_start = 2008; mode.hsync_end = 2052; mode.htotal = 2200;
+	mode.vdisplay = 1080; mode.vsync_start = 1084; mode.vsync_end = 1089; mode.vtotal = 1125;
+	intelxeedid::Sink sink = {};
+	sink.maxDotclk = 1305600; sink.maxTmdsClock = parsed.maxTmdsClock; sink.displayVer = 14;
+	CHECK(intelxeedid::modeValid(mode, sink) == intelxeedid::kOk, "parsed 340 MHz TMDS limit allows 148500 kHz mode without DP link caps");
+	mode.clock = 228800;
+	CHECK(intelxeedid::modeValid(mode, sink) == intelxeedid::kOk, "parsed 340 MHz TMDS limit allows 228800 kHz mode without DP link caps");
+	mode.clock = 340001;
+	CHECK(intelxeedid::modeValid(mode, sink) == intelxeedid::kClockHigh, "EDID/TMDS validation rejects a mode above the sink limit");
+	makeHdmiEdid(hdmiEdid, 44);   // 220 MHz sink limit
+	parsed = {};
+	CHECK(intelxeedid::parse(hdmiEdid, sizeof hdmiEdid, &parsed) && parsed.maxTmdsClock == 220000,
+	      "a lower HDMI VSDB TMDS limit is parsed");
+	sink.maxTmdsClock = parsed.maxTmdsClock;
+	mode.clock = 228800;
+	CHECK(intelxeedid::modeValid(mode, sink) == intelxeedid::kClockHigh,
+	      "EDID/TMDS validation rejects 1080p100 above the sink limit");
 
 	FakeGmbus base;
 	makeEdid(base.edid);

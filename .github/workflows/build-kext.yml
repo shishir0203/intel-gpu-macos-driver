@@ -9,6 +9,21 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Run HDMI EDID and TMDS host tests
+        run: |
+          c++ -std=c++17 -Wall -Wextra -I kernel/IntelXeFB \
+            -o /tmp/hdmi_test \
+            kernel/IntelXeFB/tests/hdmi_test.cpp \
+            kernel/IntelXeFB/IntelXeHdmi.cpp \
+            kernel/IntelXeFB/IntelXeEdid.cpp
+          /tmp/hdmi_test
+      - name: Run display-plan host tests
+        run: |
+          c++ -std=c++17 -Wall -Wextra -I kernel/IntelXeFB \
+            -o /tmp/plan_test \
+            kernel/IntelXeFB/tests/plan_test.cpp \
+            kernel/IntelXeFB/IntelXeEdid.cpp
+          /tmp/plan_test
       - name: Fetch MacKernelSDK
         run: |
           mkdir -p external
